@@ -10,6 +10,11 @@
 //!   --menu          straight into the boot-options UI
 //!   --dry-run       print the boot commands instead of executing them
 //!   --list-devices  print the hotplug scanner's results and exit
+//!   --apply-update  install the SplashOS update queued by Settings (see
+//!                   src/update.rs) with a progress page, then exit (0 =
+//!                   installed, 1 = failed: the old system stays); the init
+//!                   runs this before booting when an update is queued
+//!   --console       with --apply-update: progress on stdout, no GTK
 //!
 //! The boot-options UI is Apple-boot-picker style: libadwaita dark scheme
 //! on a black window, one disc icon per BLS entry, front and center.
@@ -18,8 +23,10 @@
 //! entries (with a USB-stick or CD icon) and can be booted the same way.
 
 mod bls;
+mod bootscreen;
 mod boot;
 mod devices;
+mod update;
 
 use adw::prelude::*;
 use gtk::gdk;
@@ -55,6 +62,8 @@ fn main() -> glib::ExitCode {
     let mut dry_run = false;
     let mut with_splash = false;
     let mut list_devices = false;
+    let mut apply_update = false;
+    let mut console = false;
     let mut boot_dir = PathBuf::from("/boot");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -65,6 +74,8 @@ fn main() -> glib::ExitCode {
             // menu shows directly anyway.
             "--menu" => {}
             "--list-devices" => list_devices = true,
+            "--apply-update" => apply_update = true,
+            "--console" => console = true,
             "--boot-dir" => {
                 if let Some(dir) = args.next() {
                     boot_dir = PathBuf::from(dir);
@@ -72,10 +83,14 @@ fn main() -> glib::ExitCode {
             }
             other => {
                 eprintln!("splash-boot-manager: unknown argument '{other}'");
-                eprintln!("usage: splash-boot-manager [--dry-run] [--splash] [--menu] [--boot-dir <path>] [--list-devices]");
+                eprintln!("usage: splash-boot-manager [--dry-run] [--splash] [--menu] [--boot-dir <path>] [--list-devices] [--apply-update [--console]]");
                 return glib::ExitCode::FAILURE;
             }
         }
+    }
+
+    if apply_update {
+        return if console { apply_update_console(&boot_dir) } else { apply_update_gui(boot_dir) };
     }
 
     // Diagnostics helper (no GTK/display needed): show what the hotplug
@@ -135,6 +150,199 @@ fn main() -> glib::ExitCode {
     // We parse our own args above; pass only argv[0] to GApplication so its
     // built-in option parser doesn't reject our flags.
     app.run_with_args(&["splash-boot-manager"])
+}
+
+/// Work directory of the update (mount points), on the init's tmpfs /run.
+const UPDATE_WORK: &str = "/run/splash-update";
+
+fn apply_update_console(boot_dir: &std::path::Path) -> glib::ExitCode {
+    let mut last = String::new();
+    let mut progress = |fraction: f64, what: &str| {
+        let line = format!("  [{:3.0}%] {what}", fraction * 100.0);
+        if line != last {
+            println!("{line}");
+            last = line;
+        }
+    };
+    let result = update::Applier::new(boot_dir, std::path::Path::new(UPDATE_WORK), &update::RealRun, &mut progress).apply();
+    match result {
+        Ok(version) => {
+            println!("  SplashOS {version} is installed.");
+            glib::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            println!("  The update could not be installed: {e}");
+            println!("  Starting the current system.");
+            glib::ExitCode::FAILURE
+        }
+    }
+}
+
+enum UpdateEvent {
+    Progress(f64, String),
+    Done(Result<String, String>),
+}
+
+/// The update page: title, progress bar, step; runs the applier on a
+/// worker thread. Success closes the app after a moment (the init boots
+/// the new system), a failure waits for the user.
+fn apply_update_gui(boot_dir: PathBuf) -> glib::ExitCode {
+    let status = Rc::new(std::cell::Cell::new(1u8));
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    let st = status.clone();
+    app.connect_activate(move |app| {
+        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+        let css = gtk::CssProvider::new();
+        css.load_from_data(
+            "
+            window { background-color: #000000; }
+            .up-percent { color: #b0b0b0; font-size: 15px; font-feature-settings: 'tnum'; }
+            .up-title { color: #e8e8e8; font-weight: 700; font-size: 18px; }
+            .up-note { color: #a8a8a8; font-size: 14px; }
+            .up-error { color: #ff7b72; font-size: 14px; }
+        ",
+        );
+        gtk::style_context_add_provider_for_display(
+            &gdk::Display::default().expect("no display"),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("Updating SplashOS")
+            .default_width(640)
+            .default_height(480)
+            .build();
+
+        // the boot screen: logo + rounded bar (bootscreen.rs) ...
+        let logo = bootscreen::Logo::load();
+        let logo_size = logo.as_ref().map(|l| (l.w, l.h));
+        let surface = logo.and_then(|l| l.surface());
+        let shown = Rc::new(std::cell::Cell::new(0.0f64));
+        let target = Rc::new(std::cell::Cell::new(0.0f64));
+        let area = gtk::DrawingArea::new();
+        area.set_hexpand(true);
+        area.set_vexpand(true);
+        let sh = shown.clone();
+        area.set_draw_func(move |_, cr, w, h| {
+            let g = bootscreen::Geometry::new(w.max(1) as u32, h.max(1) as u32, logo_size);
+            bootscreen::draw(cr, &g, surface.as_ref(), sh.get());
+        });
+
+        // ... and the text right under the bar
+        let percent = gtk::Label::new(Some("System update 0%"));
+        percent.add_css_class("up-percent");
+        let title = gtk::Label::new(None);
+        title.add_css_class("up-title");
+        title.set_visible(false);
+        let error = gtk::Label::new(None);
+        error.add_css_class("up-error");
+        let note = gtk::Label::new(Some("Do not turn off your computer."));
+        note.add_css_class("up-note");
+        for l in [&error, &note] {
+            l.set_wrap(true);
+            l.set_justify(gtk::Justification::Center);
+            l.set_max_width_chars(60);
+        }
+        error.set_visible(false);
+        let button = gtk::Button::with_label("Start SplashOS");
+        button.add_css_class("pill");
+        button.add_css_class("suggested-action");
+        button.set_halign(gtk::Align::Center);
+        button.set_margin_top(12);
+        button.set_visible(false);
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        text.set_halign(gtk::Align::Center);
+        text.set_valign(gtk::Align::Start);
+        for w in [percent.upcast_ref::<gtk::Widget>(), title.upcast_ref(), error.upcast_ref(), note.upcast_ref(), button.upcast_ref()] {
+            text.append(w);
+        }
+        let t = text.clone();
+        area.connect_resize(move |area, w, h| {
+            if !area.is_visible() {
+                return;
+            }
+            let g = bootscreen::Geometry::new(w.max(1) as u32, h.max(1) as u32, logo_size);
+            t.set_margin_top((g.bar.y + g.bar.h + (g.bar.h * 1.5).max(14.0)) as i32);
+        });
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&area));
+        overlay.add_overlay(&text);
+        window.set_content(Some(&overlay));
+        let a = app.clone();
+        button.connect_clicked(move |_| a.quit());
+        window.present();
+
+        // the bar glides towards the real progress, like the boot screen's
+        let (sh, tg, pc) = (shown.clone(), target.clone(), percent.clone());
+        let last = std::cell::Cell::new(None::<i64>);
+        area.add_tick_callback(move |area, clock| {
+            let now = clock.frame_time();
+            let dt = last.replace(Some(now)).map(|t| (now - t) as f64 / 1e6).unwrap_or(0.0);
+            let next = bootscreen::glide(sh.get(), tg.get(), dt);
+            if next != sh.get() {
+                sh.set(next);
+                pc.set_text(&format!("System update {}%", (next * 100.0).floor() as u32));
+                area.queue_draw();
+            }
+            glib::ControlFlow::Continue
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
+        let boot = boot_dir.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let mut progress = |fraction: f64, what: &str| {
+                let _ = progress_tx.send(UpdateEvent::Progress(fraction, what.to_string()));
+            };
+            let result = update::Applier::new(&boot, std::path::Path::new(UPDATE_WORK), &update::RealRun, &mut progress).apply();
+            let _ = tx.send(UpdateEvent::Done(result));
+        });
+        let (app, st) = (app.clone(), st.clone());
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    UpdateEvent::Progress(fraction, what) => {
+                        target.set(fraction.max(target.get()));
+                        area.set_tooltip_text(Some(&what));
+                    }
+                    UpdateEvent::Done(Ok(_)) => {
+                        st.set(0);
+                        target.set(1.0);
+                        note.set_text("Starting SplashOS…");
+                        let app = app.clone();
+                        glib::timeout_add_local_once(Duration::from_millis(1500), move || app.quit());
+                        return glib::ControlFlow::Break;
+                    }
+                    UpdateEvent::Done(Err(e)) => {
+                        // no bar to sit under any more: the message alone, centered
+                        area.set_visible(false);
+                        text.set_valign(gtk::Align::Center);
+                        text.set_margin_top(0);
+                        percent.set_visible(false);
+                        title.set_text("The update could not be installed");
+                        title.set_visible(true);
+                        error.set_text(&e);
+                        error.set_visible(true);
+                        note.set_text("Your current system starts instead. You can download the update again in Settings.");
+                        button.set_visible(true);
+                        button.grab_focus();
+                        return glib::ControlFlow::Break;
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    });
+    app.run_with_args(&["splash-boot-manager"]);
+    if status.get() == 0 {
+        glib::ExitCode::SUCCESS
+    } else {
+        glib::ExitCode::FAILURE
+    }
 }
 
 fn build_ui(app: &adw::Application, manager: Rc<RefCell<Manager>>, with_splash: bool) {
